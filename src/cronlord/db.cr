@@ -3,7 +3,20 @@ require "sqlite3"
 
 module CronLord
   module DB
-    MIGRATION_DIR = File.expand_path("../../db/migrations", __DIR__)
+    # Resolve the migrations dir at runtime. The compile-time __DIR__ bakes in
+    # the build machine's /src path, which doesn't exist on the deployed host;
+    # prefer CRONLORD_MIGRATIONS_DIR, then ./db/migrations next to CWD, then
+    # app-root ./db/migrations next to the binary, then the compile-time path.
+    MIGRATION_DIR = begin
+      compile_time = File.expand_path("../../db/migrations", __DIR__)
+      candidates = [
+        ENV["CRONLORD_MIGRATIONS_DIR"]?,
+        File.join(Dir.current, "db", "migrations"),
+        File.expand_path("../db/migrations", File.dirname(Process.executable_path || "")),
+        compile_time,
+      ].compact
+      candidates.find { |p| Dir.exists?(p) } || compile_time
+    end
 
     @@db : ::DB::Database?
 

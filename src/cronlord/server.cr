@@ -17,6 +17,18 @@ module CronLord
     getter config : Config
     getter scheduler : Scheduler
 
+    # Allowed shape for user-supplied job ids. The id is used verbatim as a
+    # path segment under `log_dir` (and may appear in audit targets), so it
+    # must not contain path separators, parent-dir hops, leading dots, or
+    # characters a shell/CLI will mangle. Keep it to 1-128 alnum + `_.-` with
+    # a non-dot first char; also reject literal `..` anywhere.
+    VALID_JOB_ID_RE = /\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z/
+
+    def self.valid_job_id?(id : String) : Bool
+      return false if id.includes?("..")
+      !!VALID_JOB_ID_RE.match(id)
+    end
+
     def initialize(@config : Config, @scheduler : Scheduler)
     end
 
@@ -57,6 +69,26 @@ module CronLord
         Metrics.render(sched)
       end
 
+      get "/api/engines" do |env|
+        next unless require_token(env, cfg)
+        env.response.content_type = "application/json"
+        engines = {} of String => Hash(String, String)
+        engines["shell"] = {"kind" => "shell", "status" => "built-in"}
+        engines["http"] = {"kind" => "http", "status" => "built-in"}
+        engines["claude"] = {"kind" => "claude", "status" => "built-in",
+                             "allowed_modes" => cfg.allowed_permission_modes.join(",")}
+        cfg.llm_engines.each do |name, engine|
+          engines["llm:#{name}"] = {
+            "kind"  => "llm",
+            "name"  => name,
+            "url"   => engine.url,
+            "model" => engine.model,
+            "type"  => engine.kind,
+          }
+        end
+        engines.to_json
+      end
+
       get "/api/jobs" do |env|
         next unless require_token(env, cfg)
         env.response.content_type = "application/json"
@@ -78,6 +110,12 @@ module CronLord
         next unless require_token(env, cfg)
         payload = parse_body(env)
         next unless payload
+        # Separate the two 400 cases so operators know whether to fix the id
+        # or the missing fields.
+        if (id_any = payload["id"]?) && (id_s = id_any.as_s?) && !Server.valid_job_id?(id_s)
+          env.response.status_code = 400
+          next({"error" => "invalid job id (must match /[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}/, no '..')"}.to_json)
+        end
         job = build_job(payload)
         unless job
           env.response.status_code = 400
@@ -547,11 +585,14 @@ module CronLord
       end
 
       post "/jobs" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         form = env.params.body
-        job = job_from_form(form)
+        begin
+          job = job_from_form(form)
+        rescue ex : InvalidJobIdError
+          env.response.status_code = 400
+          next "invalid job id (must match /A-Za-z0-9_][A-Za-z0-9_.-]*/, no '..')"
+        end
         job.upsert
         Audit.write("job.create", actor: "ui", target: "job:#{job.id}",
           meta: {"name" => JSON::Any.new(job.name), "kind" => JSON::Any.new(job.kind)})
@@ -560,16 +601,19 @@ module CronLord
       end
 
       post "/jobs/:id" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         existing = Job.find(env.params.url["id"])
         unless existing
           env.response.status_code = 404
           next "Not found"
         end
         form = env.params.body
-        job = job_from_form(form, base: existing)
+        begin
+          job = job_from_form(form, base: existing)
+        rescue ex : InvalidJobIdError
+          env.response.status_code = 400
+          next "invalid job id (must match /A-Za-z0-9_][A-Za-z0-9_.-]*/, no '..')"
+        end
         job.upsert
         Audit.write("job.update", actor: "ui", target: "job:#{job.id}",
           meta: {"name" => JSON::Any.new(job.name), "kind" => JSON::Any.new(job.kind)})
@@ -578,9 +622,7 @@ module CronLord
       end
 
       post "/jobs/:id/run" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         job = Job.find(env.params.url["id"])
         if job.nil?
           env.response.status_code = 404
@@ -593,9 +635,7 @@ module CronLord
       end
 
       post "/jobs/:id/delete" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         id = env.params.url["id"]
         if Job.delete(id)
           Audit.write("job.delete", actor: "ui", target: "job:#{id}")
@@ -631,9 +671,7 @@ module CronLord
       end
 
       post "/runs/:id/cancel" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         run = find_run(env.params.url["id"])
         if run.nil?
           env.response.status_code = 404
@@ -743,12 +781,7 @@ module CronLord
       end
 
       post "/github/sync" do |env|
-        if cfg.oauth_configured?
-          current_user = resolve_session.call(env)
-          next env.redirect("/auth/github") unless current_user
-        else
-          current_user = nil.as(Auth::Session?)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         unless cfg.github.configured?
           env.response.headers["Location"] = "/github"
           env.response.status_code = 303
@@ -803,12 +836,8 @@ module CronLord
       end
 
       post "/workers" do |env|
-        if cfg.oauth_configured?
-          current_user = resolve_session.call(env)
-          next env.redirect("/auth/github") unless current_user
-        else
-          current_user = nil.as(Auth::Session?)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
+        current_user = nil.as(Auth::Session?)
         name = env.params.body["name"]?.to_s.strip
         if name.empty?
           env.response.status_code = 400
@@ -830,9 +859,7 @@ module CronLord
       end
 
       post "/workers/:id/enable" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         worker = Worker.find(env.params.url["id"])
         if worker
           worker.enabled = true
@@ -844,9 +871,7 @@ module CronLord
       end
 
       post "/workers/:id/disable" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         worker = Worker.find(env.params.url["id"])
         if worker
           worker.enabled = false
@@ -858,9 +883,7 @@ module CronLord
       end
 
       post "/workers/:id/delete" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         id = env.params.url["id"]
         if Worker.delete(id)
           Audit.write("worker.delete", actor: "ui", target: "worker:#{id}", meta: {} of String => JSON::Any)
@@ -893,9 +916,7 @@ module CronLord
       # Install a single ritual by its relative file path within the grimoire.
       # Returns JSON so the page JS can update the button state without a reload.
       post "/grimoire/install" do |env|
-        if cfg.oauth_configured?
-          next env.redirect("/auth/github") unless resolve_session.call(env)
-        end
+        next unless server.require_write_auth(env, cfg, resolve_session)
         env.response.content_type = "application/json"
 
         gp = cfg.grimoire_path
@@ -969,9 +990,23 @@ module CronLord
       io.flush
     end
 
+    # Fallback for layout.ecr when a route block renders it without defining
+    # a `current_user` local. Route blocks that know the real session still
+    # shadow this with their own local via `current_user = resolve_session.call(env)`.
+    private def current_user : Auth::Session?
+      nil
+    end
+
     private def require_token(env, cfg : Config) : Bool
       expected = cfg.admin_token
-      return true if expected.nil?
+      if expected.nil?
+        # No token configured — refuse all API writes. Read-only routes
+        # (healthz, version, metrics) skip this check so they still work.
+        env.response.status_code = 403
+        env.response.content_type = "application/json"
+        env.response.print({"error" => "admin_token not configured — set CRONLORD_ADMIN_TOKEN"}.to_json)
+        return false
+      end
       presented = env.request.headers["Authorization"]?.try(&.sub(/^Bearer\s+/i, ""))
       presented ||= env.params.query["token"]?
       if Auth::Hmac.secure_compare(expected, presented)
@@ -980,6 +1015,41 @@ module CronLord
         env.response.status_code = 401
         env.response.content_type = "application/json"
         env.response.print({"error" => "unauthorized"}.to_json)
+        false
+      end
+    end
+
+    # Guard for HTML write routes. Requires EITHER a valid OAuth session
+    # OR the admin_token as a query param / cookie. Returns true if authorized.
+    # Protected so Kemal route closures can call it via `server.require_write_auth`.
+    protected def require_write_auth(env, cfg : Config, resolve_session : Proc(HTTP::Server::Context, Auth::Session?)) : Bool
+      # OAuth session wins if configured
+      if cfg.oauth_configured?
+        session = resolve_session.call(env)
+        return true if session
+        env.redirect("/auth/github")
+        return false
+      end
+      # Fall back to admin_token check via cookie or query param
+      expected = cfg.admin_token
+      unless expected
+        env.response.status_code = 403
+        env.response.content_type = "text/plain"
+        env.response.print "No auth configured. Set CRONLORD_ADMIN_TOKEN or configure GitHub OAuth."
+        return false
+      end
+      # Check token from _cronlord_token cookie or ?token= query
+      presented = env.request.headers["Cookie"]?
+        .to_s.split(";").map(&.strip)
+        .find(&.starts_with?("_cronlord_token="))
+        .try { |pair| pair.split("=", 2)[1]? }
+      presented ||= env.params.query["token"]?
+      if presented && Auth::Hmac.secure_compare(expected, presented)
+        true
+      else
+        env.response.status_code = 401
+        env.response.content_type = "text/plain"
+        env.response.print "Unauthorized. Pass ?token=<admin_token> to authenticate."
         false
       end
     end
@@ -1000,6 +1070,9 @@ module CronLord
       schedule = h["schedule"]?.try(&.as_s?)
       command = h["command"]?.try(&.as_s?)
       return nil unless schedule && command
+      # MED #1: refuse a job id that could escape log_dir or audit target
+      # (defense-in-depth; scheduler.run_log_path re-validates on write).
+      return nil unless Server.valid_job_id?(id)
       kind = h["kind"]?.try(&.as_s?) || "shell"
       job = Job.new(id, name, kind, schedule, command)
       job.description = h["description"]?.try(&.as_s?) || ""
@@ -1019,6 +1092,9 @@ module CronLord
       end
       job.retry_count = h["retry_count"]?.try(&.as_i?) || 0
       job.retry_delay_sec = h["retry_delay_sec"]?.try(&.as_i?) || 30
+      if rb = h["retry_backoff"]?.try(&.as_s?)
+        job.retry_backoff = (rb == "linear" || rb == "exponential") ? rb : "exponential"
+      end
       job.working_dir = h["working_dir"]?.try(&.as_s?)
       # args passthrough first so top-level explicit fields below win
       # over any nested args.webhook_url / args.slack_webhook_url.
@@ -1034,8 +1110,13 @@ module CronLord
       job
     end
 
+    class InvalidJobIdError < Exception; end
+
     private def job_from_form(form : HTTP::Params, base : Job? = nil) : Job
       id = form["id"]?.presence || base.try(&.id) || Job.new_id
+      # MED #1: identical charset as the API path — reject traversal /
+      # separator characters before the id becomes a log-path segment.
+      raise InvalidJobIdError.new(id) unless Server.valid_job_id?(id)
       name = form["name"]?.presence || id
       kind = form["kind"]?.presence || "shell"
       schedule = form["schedule"]?.presence || "*/5 * * * *"
@@ -1052,6 +1133,9 @@ module CronLord
       job.timeout_sec = form["timeout_sec"]?.try(&.to_i32?) || 0
       job.max_concurrent = form["max_concurrent"]?.try(&.to_i32?) || 1
       job.retry_count = form["retry_count"]?.try(&.to_i32?) || 0
+      if rb = form["retry_backoff"]?.presence
+        job.retry_backoff = (rb == "linear" || rb == "exponential") ? rb : "exponential"
+      end
       job.enabled = form["enabled"]? != "0"
       job.executor = (form["executor"]?.presence == "worker") ? "worker" : "local"
       labels_raw = form["labels"]? || ""

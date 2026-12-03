@@ -8,3 +8,26 @@ port = 7070
 
 [storage]
 data_dir = "var"
+
+[security]
+# Only these Claude --permission-mode values are allowed in jobs.
+# "dangerously-skip-permissions" is NOT in this list by default.
+# Add it explicitly if you need unattended Claude rituals with full shell access.
+allowed_permission_modes = ["plan", "auto-accept-reads"]
+# Refuse to bind to 0.0.0.0 or :: even if host is set to it.
+force_loopback = true
+
+# LLM engines — Ollama, LM Studio, or any OpenAI-compatible API.
+# Jobs with kind = "llm" select an engine via args.llm_engine.
+# Or set CRONLORD_LLM_OLLAMA_URL / CRONLORD_LLM_LMSTUDIO_URL env vars.
+
+[llm.ollama]
+url = "http://100.124.183.27:11434/v1"
+model = "hermes3:70b"
+kind = "ollama"
+
+[llm.lmstudio]
+url = "http://127.0.0.1:1234/v1"
+model = "qwen3.8-27b-obliterated"
+kind = "lmstudio"
+# api_key = "" # optional

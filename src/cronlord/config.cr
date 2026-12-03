@@ -17,8 +17,29 @@ module CronLord
     getter github_client_id : String?
     getter github_client_secret : String?
     getter grimoire_path : String?
+    getter allowed_permission_modes : Array(String)
+    getter force_loopback : Bool
+    getter allow_private_http_targets : Bool
+    getter dead_letter_threshold : Int32
+    getter llm_engines : Hash(String, LLMEngine)
 
     DEFAULT_PATH = "cronlord.toml"
+
+    # Safe default: only these Claude permission modes are allowed in jobs.
+    # "dangerously-skip-permissions" must be explicitly added to the allowlist.
+    SAFE_PERMISSION_MODES = ["plan", "auto-accept-reads"]
+
+    struct LLMEngine
+      include ::JSON::Serializable
+      property name : String
+      property url : String      # OpenAI-compatible base URL (e.g. http://localhost:1234/v1)
+      property model : String    # model ID to use
+      property kind : String     # "ollama" | "lmstudio" | "openai-compat"
+      property api_key : String? # optional API key
+
+      def initialize(@name, @url, @model, @kind = "openai-compat", @api_key = nil)
+      end
+    end
 
     struct GithubConfig
       getter repo : String?
@@ -67,7 +88,16 @@ module CronLord
                    @session_secret = nil.as(String?),
                    @github_client_id = nil.as(String?),
                    @github_client_secret = nil.as(String?),
-                   @grimoire_path = nil.as(String?))
+                   @grimoire_path = nil.as(String?),
+                   @allowed_permission_modes = SAFE_PERMISSION_MODES,
+                   @force_loopback = false,
+                   @allow_private_http_targets = false,
+                   @dead_letter_threshold = 5,
+                   @llm_engines = {} of String => LLMEngine)
+    end
+
+    def permission_mode_allowed?(mode : String) : Bool
+      @allowed_permission_modes.includes?(mode)
     end
 
     def oauth_configured? : Bool
@@ -114,6 +144,64 @@ module CronLord
         grimoire_path = candidates.find { |p| Dir.exists?(File.join(p, "rituals")) }
       end
 
+      # Security: permission mode allowlist for Claude runner
+      security_section = doc["security"]?.try(&.as_h?) || TOML::Table.new
+      allowed_modes_raw = ENV["CRONLORD_ALLOWED_PERMISSION_MODES"]?
+      allowed_permission_modes = if allowed_modes_raw
+                                   allowed_modes_raw.split(',').map(&.strip).reject(&.empty?)
+                                 elsif modes_arr = security_section["allowed_permission_modes"]?.try(&.as_a?)
+                                   modes_arr.compact_map(&.as_s?)
+                                 else
+                                   SAFE_PERMISSION_MODES
+                                 end
+
+      # Security: force loopback binding
+      force_loopback = (ENV["CRONLORD_FORCE_LOOPBACK"]? == "1") ||
+                       (security_section["force_loopback"]?.try(&.as_bool?) || false)
+
+      # Security (SSRF): HTTP job + webhook outbound traffic blocks private,
+      # loopback, link-local, CGNAT, 169.254.169.254, RFC1918 and
+      # multicast/broadcast by default. Operators who legitimately hit
+      # internal APIs opt in explicitly. ENV wins over TOML; setting the
+      # TOML flag true flips the process-wide env for every call site
+      # that reads HttpGuard.allow_private_default?.
+      allow_private_http_targets = (security_section["allow_private_http_targets"]?.try(&.as_bool?) || false)
+      if ENV["CRONLORD_ALLOW_PRIVATE_HTTP"]?.nil? && allow_private_http_targets
+        ENV["CRONLORD_ALLOW_PRIVATE_HTTP"] = "1"
+      end
+
+      # Scheduler: dead-letter threshold. After this many consecutive
+      # failures the job is auto-disabled and an audit entry is written.
+      sched_section = doc["scheduler"]?.try(&.as_h?) || TOML::Table.new
+      dead_letter_threshold = ENV["CRONLORD_DEAD_LETTER_THRESHOLD"]?.try(&.to_i32?) ||
+                              sched_section["dead_letter_threshold"]?.try(&.as_i?) || 5
+
+      # LLM engines: ollama, lmstudio, openai-compatible
+      llm_engines = {} of String => LLMEngine
+      if llm_section = doc["llm"]?.try(&.as_h?)
+        llm_section.each do |engine_name, engine_val|
+          next unless eh = engine_val.as_h?
+          url = eh["url"]?.try(&.as_s?) || next
+          model = eh["model"]?.try(&.as_s?) || next
+          kind = eh["kind"]?.try(&.as_s?) || "openai-compat"
+          api_key = eh["api_key"]?.try(&.as_s?)
+          llm_engines[engine_name] = LLMEngine.new(
+            name: engine_name, url: url, model: model, kind: kind, api_key: api_key
+          )
+        end
+      end
+      # Env-based quick engines: CRONLORD_LLM_OLLAMA_URL, CRONLORD_LLM_LMSTUDIO_URL
+      if ollama_url = ENV["CRONLORD_LLM_OLLAMA_URL"]?
+        llm_engines["ollama"] = LLMEngine.new(
+          name: "ollama", url: ollama_url, model: ENV["CRONLORD_LLM_OLLAMA_MODEL"]? || "hermes3:70b", kind: "ollama"
+        )
+      end
+      if lmstudio_url = ENV["CRONLORD_LLM_LMSTUDIO_URL"]?
+        llm_engines["lmstudio"] = LLMEngine.new(
+          name: "lmstudio", url: lmstudio_url, model: ENV["CRONLORD_LLM_LMSTUDIO_MODEL"]? || "", kind: "lmstudio"
+        )
+      end
+
       jobs = parse_file_jobs(doc["jobs"]?)
 
       gh_section = doc["github"]?.try(&.as_h?) || TOML::Table.new
@@ -126,8 +214,18 @@ module CronLord
                    (gh_section["auto_sync"]?.try(&.as_bool?) || false),
       )
 
+      # Fix 3: Force loopback if configured
+      effective_host = host
+      if force_loopback && host != "127.0.0.1" && host != "::1" && host != "localhost"
+        STDERR.puts "[security] force_loopback is on — overriding host '#{host}' → 127.0.0.1"
+        effective_host = "127.0.0.1"
+      elsif host == "0.0.0.0" || host == "::"
+        STDERR.puts "[security] WARNING: binding to #{host} exposes CronLord to the network."
+        STDERR.puts "[security] Set force_loopback = true in [security] or CRONLORD_FORCE_LOOPBACK=1 to override."
+      end
+
       Config.new(
-        listen_host: host,
+        listen_host: effective_host,
         listen_port: port.to_i32,
         data_dir: data_dir,
         db_path: db_path,
@@ -140,6 +238,11 @@ module CronLord
         github_client_id: github_client_id,
         github_client_secret: github_client_secret,
         grimoire_path: grimoire_path,
+        allowed_permission_modes: allowed_permission_modes,
+        force_loopback: force_loopback,
+        allow_private_http_targets: allow_private_http_targets,
+        dead_letter_threshold: dead_letter_threshold,
+        llm_engines: llm_engines,
       )
     end
 
