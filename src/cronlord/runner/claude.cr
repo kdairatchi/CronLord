@@ -9,7 +9,7 @@ module CronLord
     class Claude
       DEFAULT_CLI = "claude"
 
-      def self.run(job : Job, run : Run, buffer : LogBuffer) : Int32
+      def self.run(job : Job, run : Run, buffer : LogBuffer, config : Config? = nil) : Int32
         cli = job.env["CLAUDE_CLI"]? || ENV["CRONLORD_CLAUDE_CLI"]? || DEFAULT_CLI
         prompt = job.command
         args = ["-p", prompt]
@@ -17,13 +17,31 @@ module CronLord
           args << "--model" << model
         end
         if mode = job.args["permission_mode"]?.try(&.as_s?)
+          if config && !config.permission_mode_allowed?(mode)
+            buffer.write("[security] permission_mode '#{mode}' blocked by allowlist. Allowed: #{config.allowed_permission_modes.join(", ")}", :meta)
+            run.mark_finished("fail", 1, "permission_mode '#{mode}' not in allowlist")
+            return 1
+          end
           args << "--permission-mode" << mode
         end
         if job.args["bare"]?.try(&.as_bool?) == true
           args << "--bare"
         end
         if extra = job.args["extra_args"]?.try(&.as_a?)
-          args.concat(extra.compact_map(&.as_s?))
+          extra_args = extra.compact_map(&.as_s?)
+          # Defense-in-depth: refuse permission-mode flag smuggling via extra_args.
+          blocked = extra_args.find do |a|
+            la = a.downcase
+            la == "--dangerously-skip-permissions" ||
+              la.starts_with?("--dangerously-skip-permissions=") ||
+              (la.starts_with?("--permission-mode=") && config && !config.permission_mode_allowed?(a.split('=', 2)[1]))
+          end
+          if blocked
+            buffer.write("[security] extra_args contained blocked flag: #{blocked}", :meta)
+            run.mark_finished("fail", 1, "extra_args blocked: #{blocked}")
+            return 1
+          end
+          args.concat(extra_args)
         end
 
         buffer.write("$ #{cli} #{args.join(" ").sub(prompt, "<prompt>")} (#{prompt.size} chars)", :meta)
