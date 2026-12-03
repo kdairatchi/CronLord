@@ -11,9 +11,17 @@ module CronLord
 
     @active = Hash(String, Int32).new(0)
     @active_mu = Mutex.new
+    # Gap B: per-job consecutive-failure counter. In-memory only — the
+    # daemon is single-process, and after a restart we prefer to forgive
+    # (not auto-disable on stale state).
+    @failure_streak = Hash(String, Int32).new(0)
+    @failure_mu = Mutex.new
     @wakeup = Channel(Nil).new(1)
     @stop = Channel(Nil).new(1)
     @running = false
+
+    # Gap A: 15-minute cap on exponential retry wait.
+    RETRY_BACKOFF_CAP_SEC = 900
 
     def initialize(@config : Config)
     end
@@ -116,7 +124,9 @@ module CronLord
         when "http"
           Runner::Http.run(job, run, buffer)
         when "claude"
-          Runner::Claude.run(job, run, buffer)
+          Runner::Claude.run(job, run, buffer, @config)
+        when "llm"
+          Runner::LLM.run(job, run, buffer, @config)
         else
           buffer.write("unsupported job kind '#{job.kind}'", :meta)
           run.mark_finished("fail", 127, "unsupported kind #{job.kind}")
@@ -131,10 +141,42 @@ module CronLord
       end
     end
 
-    # Post-run hooks: webhook delivery and retry scheduling.
+    # Post-run hooks: webhook delivery, retry scheduling, dead-letter.
     private def after_run(job : Job, run : Run)
       Notifier.deliver(job, run)
+      record_outcome(job, run)
       schedule_retry(job, run) if should_retry?(job, run)
+    end
+
+    # Gap B: track consecutive failures per job. On N in a row the job is
+    # auto-disabled and an audit entry is written. Any success resets the
+    # streak. Only terminal outcomes count; "cancelled" is neither failure
+    # nor success for this purpose.
+    private def record_outcome(job : Job, run : Run)
+      case run.status
+      when "success"
+        @failure_mu.synchronize { @failure_streak.delete(job.id) }
+      when "fail", "timeout"
+        threshold = @config.dead_letter_threshold
+        return if threshold <= 0
+        streak = @failure_mu.synchronize do
+          n = @failure_streak[job.id] + 1
+          @failure_streak[job.id] = n
+          n
+        end
+        if streak >= threshold
+          DB.conn.exec("UPDATE jobs SET enabled=0 WHERE id=?", job.id)
+          @failure_mu.synchronize { @failure_streak.delete(job.id) }
+          Audit.write("job.dead_letter", actor: "scheduler", target: "job:#{job.id}",
+            meta: {
+              "streak"    => JSON::Any.new(streak.to_i64),
+              "threshold" => JSON::Any.new(threshold.to_i64),
+              "last_run"  => JSON::Any.new(run.id),
+            })
+          STDERR.puts "[scheduler] dead-letter job=#{job.id} after #{streak} consecutive failures (disabled)"
+          @wakeup.send(nil) rescue nil
+        end
+      end
     end
 
     private def should_retry?(job : Job, run : Run) : Bool
@@ -146,10 +188,17 @@ module CronLord
 
     private def schedule_retry(job : Job, prev : Run)
       attempt = prev.attempt + 1
-      # exponential backoff, cap at 30 minutes
       base = job.retry_delay_sec > 0 ? job.retry_delay_sec : 30
-      delay_sec = Math.min(base * (1 << (attempt - 2)), 1800)
-      STDERR.puts "[scheduler] retry job=#{job.id} attempt=#{attempt} in=#{delay_sec}s"
+      # Gap A: delay = base * 2^(attempt-1) for exponential (cap 15m);
+      # legacy "linear" jobs keep the flat delay they always had.
+      delay_sec = if job.retry_backoff == "exponential"
+                    shift = attempt - 1
+                    shift = 20 if shift > 20 # overflow guard before capping
+                    Math.min(base * (1 << shift), RETRY_BACKOFF_CAP_SEC)
+                  else
+                    base
+                  end
+      STDERR.puts "[scheduler] retry job=#{job.id} attempt=#{attempt} in=#{delay_sec}s (#{job.retry_backoff})"
       spawn do
         sleep delay_sec.seconds
         log_path = run_log_path(job)
@@ -160,9 +209,25 @@ module CronLord
       end
     end
 
+    # MED #1 defense-in-depth: the server layer should already have refused
+    # a traversal-shaped job id (Server.valid_job_id?), but anything that
+    # creates a job via another path (TOML file, grimoire, direct DB) could
+    # bypass that check. Re-validate here and raise rather than clamp.
+    class UnsafeLogPathError < Exception; end
+
     private def run_log_path(job : Job) : String
+      unless Server.valid_job_id?(job.id)
+        raise UnsafeLogPathError.new("job id #{job.id.inspect} is not a safe path segment")
+      end
       stamp = Time.utc.to_s("%Y%m%d")
-      dir = File.join(@config.log_dir, job.id, stamp)
+      base = File.expand_path(@config.log_dir)
+      dir = File.join(base, job.id, stamp)
+      resolved = File.expand_path(dir)
+      # Guarantee the joined, expanded path is still inside log_dir.
+      prefix = base.ends_with?(File::SEPARATOR) ? base : base + File::SEPARATOR
+      unless resolved == base || resolved.starts_with?(prefix)
+        raise UnsafeLogPathError.new("resolved log path #{resolved.inspect} escapes log_dir #{base.inspect}")
+      end
       Dir.mkdir_p(dir)
       File.join(dir, "#{Time.utc.to_unix_ms}-#{Run.new_id[0, 8]}.log")
     end

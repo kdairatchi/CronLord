@@ -21,6 +21,9 @@ module CronLord
     property max_concurrent : Int32 = 1
     property retry_count : Int32 = 0
     property retry_delay_sec : Int32 = 30
+    # "linear" | "exponential". New jobs default to exponential;
+    # jobs hydrated from a pre-migration row keep "linear" (set in hydrate).
+    property retry_backoff : String = "exponential"
     property enabled : Bool = true
     property source : String = "api"
     property executor : String = "local"
@@ -50,7 +53,7 @@ module CronLord
 
     COLUMNS = "id,name,description,category,kind,schedule,timezone,command," \
               "args_json,env_json,working_dir,timeout_sec,max_concurrent,retry_count," \
-              "retry_delay_sec,enabled,source,executor,labels_json,created_at,updated_at"
+              "retry_delay_sec,retry_backoff,enabled,source,executor,labels_json,created_at,updated_at"
 
     SELECT_ALL_SQL   = "SELECT " + COLUMNS + " FROM jobs"
     SELECT_BY_ID_SQL = "SELECT " + COLUMNS + " FROM jobs WHERE id = ?"
@@ -68,8 +71,8 @@ module CronLord
     UPSERT_SQL = <<-SQL
       INSERT INTO jobs (id,name,description,category,kind,schedule,timezone,command,
         args_json,env_json,working_dir,timeout_sec,max_concurrent,retry_count,
-        retry_delay_sec,enabled,source,executor,labels_json,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        retry_delay_sec,retry_backoff,enabled,source,executor,labels_json,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
         name=excluded.name,
         description=excluded.description,
@@ -85,6 +88,7 @@ module CronLord
         max_concurrent=excluded.max_concurrent,
         retry_count=excluded.retry_count,
         retry_delay_sec=excluded.retry_delay_sec,
+        retry_backoff=excluded.retry_backoff,
         enabled=excluded.enabled,
         source=excluded.source,
         executor=excluded.executor,
@@ -98,7 +102,7 @@ module CronLord
       db.exec(UPSERT_SQL,
         args: [@id, @name, @description, @category, @kind, @schedule, @timezone,
                @command, @args.to_json, @env.to_json, @working_dir, @timeout_sec,
-               @max_concurrent, @retry_count, @retry_delay_sec,
+               @max_concurrent, @retry_count, @retry_delay_sec, @retry_backoff,
                (@enabled ? 1 : 0), @source, @executor, @labels.to_json,
                @created_at, @updated_at])
     end
@@ -127,6 +131,8 @@ module CronLord
       j.max_concurrent = rs.read(Int32 | Int64).to_i32
       j.retry_count = rs.read(Int32 | Int64).to_i32
       j.retry_delay_sec = rs.read(Int32 | Int64).to_i32
+      rb = rs.read(String)
+      j.retry_backoff = (rb == "exponential" || rb == "linear") ? rb : "linear"
       j.enabled = rs.read(Int32 | Int64) != 0
       j.source = rs.read(String)
       j.executor = rs.read(String)
