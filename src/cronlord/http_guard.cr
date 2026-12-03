@@ -12,10 +12,14 @@ module CronLord
   #   - Optionally resolves the host and refuses RFC1918, loopback,
   #     link-local, CGNAT, multicast, or broadcast addresses.
   #
-  # Private-network blocking is opt-in because CronLord is often used to
-  # hit internal APIs from inside a cluster. Set
-  # `CRONLORD_BLOCK_PRIVATE_NETS=1` to flip the default, or pass
-  # `allow_private: false` at the call site.
+  # Private-network blocking is now ON by default (SSRF-safe). To hit
+  # internal APIs from inside a cluster, opt out with one of:
+  #   - TOML: [security].allow_private_http_targets = true
+  #     (threaded into the caller's `allow_private:` argument)
+  #   - env: CRONLORD_ALLOW_PRIVATE_HTTP=1 (process-wide override)
+  # The legacy env var `CRONLORD_BLOCK_PRIVATE_NETS=1` is still honored
+  # but is now a no-op by itself; it forces blocking even if the override
+  # env var is set to anything else.
   module HttpGuard
     class Rejected < Exception; end
 
@@ -73,8 +77,13 @@ module CronLord
       q && !q.empty? ? "#{p}?#{q}" : p
     end
 
+    # Default-safe: private networks are BLOCKED unless the operator
+    # explicitly opts in via `CRONLORD_ALLOW_PRIVATE_HTTP=1`. The legacy
+    # `CRONLORD_BLOCK_PRIVATE_NETS=1` is honored as a belt-and-suspenders
+    # force-block: if set, it overrides the opt-out.
     def self.allow_private_default? : Bool
-      ENV["CRONLORD_BLOCK_PRIVATE_NETS"]? != "1"
+      return false if ENV["CRONLORD_BLOCK_PRIVATE_NETS"]? == "1"
+      ENV["CRONLORD_ALLOW_PRIVATE_HTTP"]? == "1"
     end
 
     private def self.ensure_public_host!(host : String) : Nil

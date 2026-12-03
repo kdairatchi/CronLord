@@ -147,17 +147,30 @@ describe CronLord::HttpGuard do
   end
 
   describe ".allow_private_default?" do
-    it "is true when CRONLORD_BLOCK_PRIVATE_NETS is unset" do
+    it "is false by default (private nets blocked)" do
       ENV.delete("CRONLORD_BLOCK_PRIVATE_NETS")
-      CronLord::HttpGuard.allow_private_default?.should be_true
+      ENV.delete("CRONLORD_ALLOW_PRIVATE_HTTP")
+      CronLord::HttpGuard.allow_private_default?.should be_false
     end
 
-    it "is false when CRONLORD_BLOCK_PRIVATE_NETS=1" do
+    it "is true when CRONLORD_ALLOW_PRIVATE_HTTP=1" do
+      ENV.delete("CRONLORD_BLOCK_PRIVATE_NETS")
+      ENV["CRONLORD_ALLOW_PRIVATE_HTTP"] = "1"
+      begin
+        CronLord::HttpGuard.allow_private_default?.should be_true
+      ensure
+        ENV.delete("CRONLORD_ALLOW_PRIVATE_HTTP")
+      end
+    end
+
+    it "stays false when CRONLORD_BLOCK_PRIVATE_NETS=1 even with opt-out set" do
+      ENV["CRONLORD_ALLOW_PRIVATE_HTTP"] = "1"
       ENV["CRONLORD_BLOCK_PRIVATE_NETS"] = "1"
       begin
         CronLord::HttpGuard.allow_private_default?.should be_false
       ensure
         ENV.delete("CRONLORD_BLOCK_PRIVATE_NETS")
+        ENV.delete("CRONLORD_ALLOW_PRIVATE_HTTP")
       end
     end
   end
