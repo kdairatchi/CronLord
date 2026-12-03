@@ -445,6 +445,33 @@ module CronLord
         env.redirect "/auth/github"
       end
 
+      # Set the _cronlord_token cookie from ?token= so the UI stops demanding
+      # it on every form POST. Only used when GitHub OAuth is not configured;
+      # OAuth sessions take precedence everywhere. The redirect strips ?token=
+      # out of the URL so the browser history doesn't keep it.
+      get "/auth/token" do |env|
+        presented = env.params.query["token"]?
+        expected = cfg.admin_token
+        return_to = env.params.query["return"]? || "/"
+        return_to = "/" unless return_to.starts_with?("/") && !return_to.starts_with?("//")
+        unless expected && presented && Auth::Hmac.secure_compare(expected, presented)
+          env.response.status_code = 401
+          env.response.content_type = "text/plain"
+          next "Bad token."
+        end
+        max_age = 60 * 60 * 24 * 7 # one week
+        env.response.headers["Set-Cookie"] =
+          "_cronlord_token=#{presented}; HttpOnly; SameSite=Lax; Max-Age=#{max_age}; Path=/"
+        env.redirect return_to
+      end
+
+      # Clear the token cookie, local equivalent of /auth/logout for token auth.
+      get "/auth/token/forget" do |env|
+        env.response.headers["Set-Cookie"] =
+          "_cronlord_token=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/"
+        env.redirect "/"
+      end
+
       # ---- Session resolver -----------------------------------------------
       # Returns the verified session or nil. Defined once, closed over cfg.
       # Every guarded route calls this and redirects to /auth/github on nil.
@@ -1038,18 +1065,26 @@ module CronLord
         env.response.print "No auth configured. Set CRONLORD_ADMIN_TOKEN or configure GitHub OAuth."
         return false
       end
-      # Check token from _cronlord_token cookie or ?token= query
-      presented = env.request.headers["Cookie"]?
+      # Check token from _cronlord_token cookie or ?token= query. On a valid
+      # ?token= query we also set the cookie so follow-up form POSTs don't have
+      # to carry the token themselves.
+      cookie_token = env.request.headers["Cookie"]?
         .to_s.split(";").map(&.strip)
         .find(&.starts_with?("_cronlord_token="))
         .try { |pair| pair.split("=", 2)[1]? }
-      presented ||= env.params.query["token"]?
+      query_token = env.params.query["token"]?
+      presented = cookie_token || query_token
       if presented && Auth::Hmac.secure_compare(expected, presented)
+        if cookie_token.nil? && query_token
+          max_age = 60 * 60 * 24 * 7
+          env.response.headers["Set-Cookie"] =
+            "_cronlord_token=#{query_token}; HttpOnly; SameSite=Lax; Max-Age=#{max_age}; Path=/"
+        end
         true
       else
         env.response.status_code = 401
         env.response.content_type = "text/plain"
-        env.response.print "Unauthorized. Pass ?token=<admin_token> to authenticate."
+        env.response.print "Unauthorized. Visit /auth/token?token=<admin_token> once, or pass ?token=<admin_token> on this request."
         false
       end
     end
